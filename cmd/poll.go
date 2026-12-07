@@ -15,7 +15,7 @@ type pollResult struct {
 
 // pollUntil calls poll every interval until it reports done, fails, or the
 // timeout expires. Each call runs in a goroutine, so the timeout holds even
-// when a call blocks (kubectl exec has no deadline of its own); a blocked call
+// when a call blocks (a Kafka call may hang past its own deadline); a blocked call
 // is then abandoned, which is fine for a command about to exit.
 func pollUntil(timeout time.Duration, interval time.Duration, poll func() (bool, error)) error {
 	deadline := time.After(timeout)

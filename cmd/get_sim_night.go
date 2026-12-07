@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -48,9 +49,17 @@ var getSimNightCmd = &cobra.Command{
 Kafka topic. Wait for it until --timeout if the simulator has not written it
 yet. Fail at once if there are several (e.g. a reused cluster).`,
 	Run: func(cmd *cobra.Command, args []string) {
+		kafkaCfg := kafkaConfigFromFlags()
+		cobra.CheckErr(kafkaCfg.validate())
+		kafka, err := newKafkaClient(kafkaCfg)
+		cobra.CheckErr(err)
+		defer kafka.close()
+
 		night := ""
-		err := pollUntil(simNightTimeout, 10*time.Second, func() (bool, error) {
-			topics, err := getKafkaTopics()
+		err = pollUntil(simNightTimeout, 10*time.Second, func() (bool, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), kafkaTimeout)
+			defer cancel()
+			topics, err := kafka.topics(ctx)
 			if err != nil {
 				return false, err
 			}

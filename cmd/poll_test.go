@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// A poll that never returns (e.g. a kubectl exec hanging) must not hold the
+// A poll that never returns (e.g. a hanging Kafka call) must not hold the
 // caller past its timeout.
 func TestPollUntilTimesOutOnBlockedPoll(t *testing.T) {
 	start := time.Now()

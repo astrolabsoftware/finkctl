@@ -4,6 +4,7 @@ Copyright © 2023 NAME HERE <EMAIL ADDRESS>
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -18,7 +19,15 @@ var getTopicCmd = &cobra.Command{
 	Short:   "List kafka topics produced by the fink-broker",
 	Run: func(cmd *cobra.Command, args []string) {
 		slog.Info("List kafka topics produced by the fink-broker")
-		topics, err := getFinkTopics()
+		kafkaCfg := kafkaConfigFromFlags()
+		cobra.CheckErr(kafkaCfg.validate())
+		kafka, err := newKafkaClient(kafkaCfg)
+		cobra.CheckErr(err)
+		defer kafka.close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), kafkaTimeout)
+		defer cancel()
+		topics, err := getFinkTopics(ctx, kafka, kafkaCfg.prefix)
 		cobra.CheckErr(err)
 		if len(topics) == 0 {
 			fmt.Println("No fink topics found")

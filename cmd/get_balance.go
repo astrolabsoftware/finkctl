@@ -5,6 +5,7 @@ package cmd
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,17 +27,6 @@ import (
 )
 
 const (
-	// Topics fed by the user-defined filters. They carry no night suffix, so
-	// their high watermark is cumulative over every run: messages are
-	// attributed to a night by bracketing the run window with
-	// offset-by-timestamp lookups.
-	filterTopicPattern = "fink_.*_ztf"
-
-	// Per-night counting topic, fed by the whole science dataframe (see
-	// bin/ztf/distribute.py in fink-broker), hence one message per science
-	// alert.
-	countingTopicPrefix = "fink_ztf_"
-
 	// Reported when a value could not be determined, e.g. a dataset that does
 	// not exist yet.
 	unknownCount = int64(-1)
@@ -93,7 +84,9 @@ number of messages pushed to each distribution topic.
 
 Counts are read from the sources of truth, so no Spark job is needed:
   - consumed alerts come from the offsets recorded in the stream2raw checkpoint
-  - distributed alerts come from the Kafka offsets of the distribution topics
+  - distributed alerts come from the Kafka offsets of the distribution topics,
+    read with the native Kafka client (--kafka-bootstrap, --kafka-protocol,
+    --topic-prefix, credentials in KAFKA_SASL_USERNAME / KAFKA_SASL_PASSWORD)
 
 Requires an HDFS-backed deployment. Everything but DISTRIB is read from HDFS,
 by connecting to the NameNode(s) given with --namenode (RPC port) and to the
@@ -116,10 +109,10 @@ Columns:
   SCI(f)     number of parquet files written by raw2science
   SCI        total size of those files
   DISTRIB    science alerts pushed by the distribution job, read from the end
-             offset of the per-night counting topic fink_ztf_<night>, which
+             offset of the per-night counting topic <topic-prefix>ztf_<night>, which
              receives every science alert once. The end offset is cumulative:
              a night distributed twice (e.g. replayed) counts twice. The
-             fink_*_ztf filter topics are reported separately, per run window.
+             <topic-prefix>*_ztf filter topics are reported separately, per run window.
 
 With --prod-api, three more columns compare each night with the statistics
 of the production broker (POST <url>/api/v1/statistics):
@@ -139,7 +132,13 @@ RAW files means nothing about how many alerts got through.`,
 		cobra.CheckErr(err)
 		defer reader.close()
 
-		reporter, err := newBalanceReporter(reader, balancePrefix, balanceCron, balanceNightOffset)
+		kafkaCfg := kafkaConfigFromFlags()
+		cobra.CheckErr(kafkaCfg.validate())
+		kafka, err := newKafkaClient(kafkaCfg)
+		cobra.CheckErr(err)
+		defer kafka.close()
+
+		reporter, err := newBalanceReporter(reader, kafka, kafkaCfg.prefix, balancePrefix, balanceCron, balanceNightOffset)
 		cobra.CheckErr(err)
 
 		nights := []string{balanceNight}
@@ -276,19 +275,12 @@ type balanceReporter struct {
 	cron        string
 	offsetHours int
 	hdfs        hdfsReader
-	kafkaPod    string
-	// exec runs a command in a pod, execInPod when nil; tests replace it
-	exec podExecutor
+	kafka       kafkaClient
+	// topicPrefix is the prefix of the distribution topics, e.g. fink_
+	topicPrefix string
 }
 
-// noMatchingTopicMsg is printed by kafka-get-offsets.sh, which then exits 1,
-// when no topic matches its selection
-const noMatchingTopicMsg = "Could not match any topic-partitions"
-
-// podExecutor runs a command in a container of a pod and returns its output
-type podExecutor func(namespace string, pod string, container string, command []string) (string, error)
-
-func newBalanceReporter(reader hdfsReader, prefix string, cron string, offsetHours int) (*balanceReporter, error) {
+func newBalanceReporter(reader hdfsReader, kafka kafkaClient, topicPrefix string, prefix string, cron string, offsetHours int) (*balanceReporter, error) {
 	if _, err := time.Parse("15:04", cron); err != nil {
 		return nil, fmt.Errorf("invalid cron time %q, expected HH:MM: %w", cron, err)
 	}
@@ -301,34 +293,9 @@ func newBalanceReporter(reader hdfsReader, prefix string, cron string, offsetHou
 		cron:        cron,
 		offsetHours: offsetHours,
 		hdfs:        reader,
-		kafkaPod:    resolvePod(kafkaNamespace, kafkaBrokerSelector, kafkaPodFallback),
+		kafka:       kafka,
+		topicPrefix: topicPrefix,
 	}, nil
-}
-
-// kafkaOffsets returns the offsets of a topic selection at the given time,
-// which is -1 (latest), -2 (earliest) or a number of milliseconds since epoch.
-func (r *balanceReporter) kafkaOffsets(selector []string, timeSpec string) (map[string]int64, error) {
-	command := append([]string{
-		kafkaOffsetsBin,
-		"--bootstrap-server", kafkaBootstrapServer,
-		"--time", timeSpec,
-	}, selector...)
-
-	exec := r.exec
-	if exec == nil {
-		exec = execInPod
-	}
-	out, err := exec(kafkaNamespace, r.kafkaPod, kafkaContainer, command)
-	if err != nil && strings.Contains(out, noMatchingTopicMsg) {
-		// No topic matches the selection yet, e.g. before the broker
-		// distributes its first alert: there is no offset, not an error.
-		slog.Info("no Kafka topic available yet", "selector", selector)
-		return map[string]int64{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return parseOffsets(out), nil
 }
 
 // nights returns every observing night present in the raw dataset.
@@ -359,20 +326,23 @@ func (r *balanceReporter) balance(night string) (nightBalance, error) {
 		return nightBalance{}, err
 	}
 
+	// Kafka is queried first: when it is unreachable, the run fails after a
+	// single timeout.
+	perTopic, err := r.filterCounts(start, end)
+	if err != nil {
+		return nightBalance{}, err
+	}
+
 	balance := nightBalance{
 		night:       night,
 		consumed:    r.consumed(night),
 		distributed: r.distributed(night),
 		windowStart: start,
 		windowEnd:   end,
+		perTopic:    perTopic,
 	}
 	balance.rawFiles, balance.rawBytes = r.dataset(path.Join(r.prefix, "raw", night))
 	balance.sciFiles, balance.sciBytes = r.dataset(path.Join(r.prefix, "science", night))
-
-	balance.perTopic, err = r.filterCounts(start, end)
-	if err != nil {
-		return nightBalance{}, err
-	}
 	return balance, nil
 }
 
@@ -425,19 +395,42 @@ func (r *balanceReporter) dataset(dataPath string) (int64, int64) {
 }
 
 // distributed returns the number of science alerts pushed to the per-night
-// counting topic.
+// counting topic, unknownCount when that topic does not exist or when any of
+// its partitions could not be read.
 func (r *balanceReporter) distributed(night string) int64 {
-	offsets, err := r.kafkaOffsets([]string{"--topic", countingTopicPrefix + night}, "-1")
-	if err != nil || len(offsets) == 0 {
-		slog.Debug("no counting topic", "night", night)
+	topic := countingTopic(r.topicPrefix, night)
+
+	ctx, cancel := context.WithTimeout(context.Background(), kafkaTimeout)
+	defer cancel()
+	topics, err := r.kafka.topics(ctx)
+	if err != nil || !slices.Contains(topics, topic) {
+		slog.Debug("no counting topic", "night", night, "topic", topic, "error", err)
+		return unknownCount
+	}
+
+	ctx, cancel = context.WithTimeout(context.Background(), kafkaTimeout)
+	defer cancel()
+	offsets, err := r.kafka.offsets(ctx, []string{topic}, offsetSpec{latest: true})
+	if err != nil {
+		slog.Debug("unable to read the counting topic", "topic", topic, "error", err)
 		return unknownCount
 	}
 
 	total := int64(0)
-	for _, offset := range offsets {
-		if offset != unknownCount {
-			total += offset
+	found := false
+	for key, offset := range offsets {
+		if strings.HasSuffix(key, ":-1") {
+			continue
 		}
+		if offset == unknownCount {
+			// A partition that did not answer: the sum would be a lower bound.
+			return unknownCount
+		}
+		total += offset
+		found = true
+	}
+	if !found {
+		return unknownCount
 	}
 	return total
 }
@@ -445,34 +438,44 @@ func (r *balanceReporter) distributed(night string) int64 {
 // filterCounts returns the number of messages each filter topic received during
 // the run window.
 func (r *balanceReporter) filterCounts(start time.Time, end time.Time) ([]topicCount, error) {
-	selector := []string{"--topic-partitions", filterTopicPattern}
-
-	hwm, err := r.kafkaOffsets(selector, "-1")
+	ctx, cancel := context.WithTimeout(context.Background(), kafkaTimeout)
+	defer cancel()
+	all, err := r.kafka.topics(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("unable to read the offsets of %s: %w", filterTopicPattern, err)
+		return nil, fmt.Errorf("unable to list the Kafka topics: %w", err)
 	}
-	if len(hwm) == 0 {
+	topics := filterTopics(r.topicPrefix, all)
+	if len(topics) == 0 {
+		// No filter topic yet, e.g. before the broker distributes its first
+		// alert: there is no offset, not an error.
+		slog.Info("no Kafka filter topic available yet", "prefix", r.topicPrefix)
 		return nil, nil
 	}
 
-	earliest, err := r.kafkaOffsets(selector, "-2")
+	read := func(spec offsetSpec) (map[string]int64, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), kafkaTimeout)
+		defer cancel()
+		return r.kafka.offsets(ctx, topics, spec)
+	}
+
+	hwm, err := read(offsetSpec{latest: true})
+	if err != nil {
+		return nil, fmt.Errorf("unable to read the offsets of the filter topics: %w", err)
+	}
+	earliest, err := read(offsetSpec{earliest: true})
 	if err != nil {
 		return nil, err
 	}
-	startOffsets, err := r.kafkaOffsets(selector, epochMillis(start))
+	startOffsets, err := read(offsetSpec{afterMilli: start.UnixMilli()})
 	if err != nil {
 		return nil, err
 	}
-	endOffsets, err := r.kafkaOffsets(selector, epochMillis(end))
+	endOffsets, err := read(offsetSpec{afterMilli: end.UnixMilli()})
 	if err != nil {
 		return nil, err
 	}
 
 	return computeDeltas(hwm, earliest, startOffsets, endOffsets), nil
-}
-
-func epochMillis(t time.Time) string {
-	return strconv.FormatInt(t.UnixMilli(), 10)
 }
 
 // runWindow returns the window during which the run processing the given night
@@ -545,31 +548,6 @@ func parseCheckpointOffsets(content string) (int64, error) {
 		return unknownCount, err
 	}
 	return total, nil
-}
-
-// parseOffsets reads the output of kafka-get-offsets.sh, one
-// "topic:partition:offset" per line, into a map keyed by "topic:partition".
-// The offset is -1 or empty when no message carries a timestamp past the
-// requested bound; both are reported as unknown.
-func parseOffsets(out string) map[string]int64 {
-	offsets := make(map[string]int64)
-
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	for scanner.Scan() {
-		fields := strings.Split(strings.TrimSpace(scanner.Text()), ":")
-		if len(fields) != 3 {
-			continue
-		}
-
-		key := fields[0] + ":" + fields[1]
-		offset, err := strconv.ParseInt(fields[2], 10, 64)
-		if err != nil || offset < 0 {
-			offsets[key] = unknownCount
-			continue
-		}
-		offsets[key] = offset
-	}
-	return offsets
 }
 
 // computeDeltas returns, per topic, the number of messages produced between the

@@ -4,6 +4,7 @@ Copyright © 2023 NAME HERE <EMAIL ADDRESS>
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -37,13 +38,21 @@ topics are listed. Topics found but not expected are logged, not an error.`,
 		required, err := requiredTopics(groups, withoutGroups)
 		cobra.CheckErr(err)
 
+		kafkaCfg := kafkaConfigFromFlags()
+		cobra.CheckErr(kafkaCfg.validate())
+		kafka, err := newKafkaClient(kafkaCfg)
+		cobra.CheckErr(err)
+		defer kafka.close()
+
 		start := time.Now()
 		slog.Info("Wait for kafka topics produced by the fink-broker", "expected", len(required))
 		// Written by the poll, read on timeout while a poll may still run
 		var mu sync.Mutex
 		missing := required
 		err = pollUntil(timeout, 10*time.Second, func() (bool, error) {
-			topics, err := getFinkTopics()
+			ctx, cancel := context.WithTimeout(context.Background(), kafkaTimeout)
+			defer cancel()
+			topics, err := getFinkTopics(ctx, kafka, kafkaCfg.prefix)
 			if err != nil {
 				return false, err
 			}
