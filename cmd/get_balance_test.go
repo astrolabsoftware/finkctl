@@ -431,6 +431,29 @@ func TestDistributedUsesPrefix(t *testing.T) {
 	assert.Equal(t, reporter.distributed("20261130"), int64(7))
 }
 
+// A partition whose offset could not be read makes the sum a lower bound, not
+// the count: report it as unknown rather than a low number.
+func TestDistributedPartialPartitionIsUnknown(t *testing.T) {
+	kafka := &fakeKafka{
+		topicList: []string{"fink_ztf_20261130"},
+		latest:    map[string]int64{"fink_ztf_20261130:0": 5, "fink_ztf_20261130:1": unknownCount},
+	}
+	reporter := &balanceReporter{kafka: kafka, topicPrefix: "fink_"}
+
+	assert.Equal(t, reporter.distributed("20261130"), unknownCount)
+}
+
+// An existing counting topic that received nothing counts 0, not unknown.
+func TestDistributedEmptyTopicIsZero(t *testing.T) {
+	kafka := &fakeKafka{
+		topicList: []string{"fink_ztf_20261130"},
+		latest:    map[string]int64{"fink_ztf_20261130:0": 0, "fink_ztf_20261130:1": 0},
+	}
+	reporter := &balanceReporter{kafka: kafka, topicPrefix: "fink_"}
+
+	assert.Equal(t, reporter.distributed("20261130"), int64(0))
+}
+
 func TestDistributedMissingCountingTopic(t *testing.T) {
 	kafka := &fakeKafka{topicList: []string{"fink_ztf_20261129"}}
 	reporter := &balanceReporter{kafka: kafka, topicPrefix: "fink_"}

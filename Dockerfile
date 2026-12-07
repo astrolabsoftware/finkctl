@@ -16,7 +16,7 @@
 #
 
 # Image running finkctl in the cluster, e.g. the fink-broker report CronJob.
-# finkctl talks to the Kubernetes API only, so a static binary is enough.
+# finkctl talks to Kafka and HDFS over the network only, so a static binary is enough.
 
 FROM golang:1.27 AS builder
 

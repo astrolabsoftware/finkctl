@@ -82,6 +82,15 @@ func TestConfigEnvFallback(t *testing.T) {
 }
 
 func TestConfigDefaults(t *testing.T) {
+	for _, name := range []string{"kafka-bootstrap", "kafka-protocol", "topic-prefix"} {
+		f := rootCmd.PersistentFlags().Lookup(name)
+		resetFlag := func() {
+			_ = f.Value.Set(f.DefValue)
+			f.Changed = false
+		}
+		resetFlag()
+		t.Cleanup(resetFlag)
+	}
 	t.Setenv("KAFKA_BOOTSTRAP", "")
 	t.Setenv("KAFKA_SECURITY_PROTOCOL", "")
 	t.Setenv("KAFKA_TOPIC_PREFIX", "")
@@ -101,8 +110,14 @@ func TestUnreachableKafkaFailsFast(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	start := time.Now()
-	if _, err := c.topics(ctx); err == nil {
+	_, err = c.topics(ctx)
+	if err == nil {
 		t.Fatal("expected an error")
+	}
+	for _, want := range []string{"127.0.0.1:1", "PLAINTEXT"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %s", err, want)
+		}
 	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("took %s", d)

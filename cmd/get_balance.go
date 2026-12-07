@@ -326,20 +326,23 @@ func (r *balanceReporter) balance(night string) (nightBalance, error) {
 		return nightBalance{}, err
 	}
 
+	// Kafka is queried first: when it is unreachable, the run fails after a
+	// single timeout.
+	perTopic, err := r.filterCounts(start, end)
+	if err != nil {
+		return nightBalance{}, err
+	}
+
 	balance := nightBalance{
 		night:       night,
 		consumed:    r.consumed(night),
 		distributed: r.distributed(night),
 		windowStart: start,
 		windowEnd:   end,
+		perTopic:    perTopic,
 	}
 	balance.rawFiles, balance.rawBytes = r.dataset(path.Join(r.prefix, "raw", night))
 	balance.sciFiles, balance.sciBytes = r.dataset(path.Join(r.prefix, "science", night))
-
-	balance.perTopic, err = r.filterCounts(start, end)
-	if err != nil {
-		return nightBalance{}, err
-	}
 	return balance, nil
 }
 
@@ -392,7 +395,8 @@ func (r *balanceReporter) dataset(dataPath string) (int64, int64) {
 }
 
 // distributed returns the number of science alerts pushed to the per-night
-// counting topic, unknownCount when that topic does not exist.
+// counting topic, unknownCount when that topic does not exist or when any of
+// its partitions could not be read.
 func (r *balanceReporter) distributed(night string) int64 {
 	topic := countingTopic(r.topicPrefix, night)
 
@@ -415,8 +419,12 @@ func (r *balanceReporter) distributed(night string) int64 {
 	total := int64(0)
 	found := false
 	for key, offset := range offsets {
-		if strings.HasSuffix(key, ":-1") || offset == unknownCount {
+		if strings.HasSuffix(key, ":-1") {
 			continue
+		}
+		if offset == unknownCount {
+			// A partition that did not answer: the sum would be a lower bound.
+			return unknownCount
 		}
 		total += offset
 		found = true
