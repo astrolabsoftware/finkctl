@@ -96,3 +96,64 @@ func TestUnreachableKafkaFailsFast(t *testing.T) {
 		t.Errorf("took %s", d)
 	}
 }
+
+var mixedTopics = []string{
+	"fink_early_sn_ztf",
+	"fink_ztf_20261130",
+	"k8s_fink_early_sn_ztf",
+	"k8s_fink_ztf_20261130",
+	"sim_ztf_public_20261130",
+	"fink_x.y_ztf",
+}
+
+func sameTopics(got, want []string) bool {
+	return strings.Join(got, ",") == strings.Join(want, ",")
+}
+
+func TestCountingTopic(t *testing.T) {
+	if got := countingTopic("fink_", "20261130"); got != "fink_ztf_20261130" {
+		t.Errorf("got %q", got)
+	}
+	if got := countingTopic("k8s_fink_", "20261130"); got != "k8s_fink_ztf_20261130" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestFilterTopicsDefaultPrefix(t *testing.T) {
+	want := []string{"fink_early_sn_ztf", "fink_x.y_ztf"}
+	if got := filterTopics("fink_", mixedTopics); !sameTopics(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestFilterTopicsIjclabPrefix(t *testing.T) {
+	want := []string{"k8s_fink_early_sn_ztf"}
+	if got := filterTopics("k8s_fink_", mixedTopics); !sameTopics(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestFilterTopicsQuotesPrefix(t *testing.T) {
+	if got := filterTopics("fink.", []string{"finkX_a_ztf"}); !sameTopics(got, nil) {
+		t.Errorf("the dot must be literal, got %v", got)
+	}
+}
+
+func TestFinkTopics(t *testing.T) {
+	for _, prefix := range []string{"fink_", "k8s_fink_"} {
+		got := finkTopics(prefix, mixedTopics)
+		if len(got) == 0 {
+			t.Fatalf("%s: no topic selected", prefix)
+		}
+		for _, topic := range got {
+			if !strings.HasPrefix(topic, prefix) {
+				t.Errorf("%s: selected foreign topic %q", prefix, topic)
+			}
+		}
+	}
+	for _, topic := range finkTopics("fink_", mixedTopics) {
+		if strings.HasPrefix(topic, "k8s_fink_") {
+			t.Errorf("fink_ selection holds k8s_fink topic %q", topic)
+		}
+	}
+}

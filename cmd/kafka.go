@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -179,3 +181,36 @@ func (k *kadmClient) offsets(ctx context.Context, topics []string, spec offsetSp
 }
 
 func (k *kadmClient) close() { k.cl.Close() }
+
+// countingTopic returns the name of the counting topic of a night for the
+// distribution with the given topic prefix.
+func countingTopic(prefix, night string) string {
+	return prefix + "ztf_" + night
+}
+
+// filterTopics returns the sorted topics matching ^prefix.*_ztf$, where the
+// prefix is matched literally.
+func filterTopics(prefix string, topics []string) []string {
+	re := regexp.MustCompile("^" + regexp.QuoteMeta(prefix) + ".*_ztf$")
+	var res []string
+	for _, t := range topics {
+		if re.MatchString(t) {
+			res = append(res, t)
+		}
+	}
+	sort.Strings(res)
+	return res
+}
+
+// finkTopics returns the sorted topics starting with the distribution prefix,
+// so that a broker never selects the topics of another prefix.
+func finkTopics(prefix string, topics []string) []string {
+	var res []string
+	for _, t := range topics {
+		if strings.HasPrefix(t, prefix) {
+			res = append(res, t)
+		}
+	}
+	sort.Strings(res)
+	return res
+}
