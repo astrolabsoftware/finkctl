@@ -30,7 +30,7 @@ func testCtx(t *testing.T) context.Context {
 
 func plaintextClient(t *testing.T, addr string) kafkaClient {
 	t.Helper()
-	c, err := newKafkaClient(kafkaConfig{protocol: "PLAINTEXT", bootstrap: addr})
+	c, err := newKafkaClient(kafkaConfig{protocol: "PLAINTEXT", bootstrap: addr, prefix: "fink_"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func saslCluster(t *testing.T) string {
 
 func TestFakeSaslScramSha512(t *testing.T) {
 	addr := saslCluster(t)
-	c, err := newKafkaClient(kafkaConfig{protocol: "SASL_PLAINTEXT", bootstrap: addr, username: "fink", password: "good-pw"})
+	c, err := newKafkaClient(kafkaConfig{protocol: "SASL_PLAINTEXT", bootstrap: addr, prefix: "fink_", username: "fink", password: "good-pw"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestFakeSaslScramSha512(t *testing.T) {
 
 func TestFakeSaslWrongPassword(t *testing.T) {
 	addr := saslCluster(t)
-	c, err := newKafkaClient(kafkaConfig{protocol: "SASL_PLAINTEXT", bootstrap: addr, username: "fink", password: "bad-pw-xyz"})
+	c, err := newKafkaClient(kafkaConfig{protocol: "SASL_PLAINTEXT", bootstrap: addr, prefix: "fink_", username: "fink", password: "bad-pw-xyz"})
 	if err != nil {
 		t.Fatal(err)
 	}

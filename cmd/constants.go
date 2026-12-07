@@ -12,5 +12,4 @@ const (
 	kafkaContainer       = "kafka"
 	kafkaBootstrapServer = "kafka-cluster-kafka-bootstrap.kafka:9092"
 	kafkaTopicsBin       = "bin/kafka-topics.sh"
-	kafkaOffsetsBin      = "bin/kafka-get-offsets.sh"
 )

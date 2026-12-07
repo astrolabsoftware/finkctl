@@ -91,6 +91,9 @@ func (c kafkaConfig) validate() error {
 	if c.bootstrap == "" {
 		return fmt.Errorf("empty Kafka bootstrap server")
 	}
+	if c.prefix == "" {
+		return fmt.Errorf("empty topic prefix: set --topic-prefix or %s", envKafkaPrefix)
+	}
 	return nil
 }
 
@@ -153,6 +156,10 @@ func (k *kadmClient) topics(ctx context.Context) ([]string, error) {
 }
 
 func (k *kadmClient) offsets(ctx context.Context, topics []string, spec offsetSpec) (map[string]int64, error) {
+	if len(topics) == 0 {
+		// kadm lists every topic when given none.
+		return map[string]int64{}, nil
+	}
 	var (
 		lo  kadm.ListedOffsets
 		err error

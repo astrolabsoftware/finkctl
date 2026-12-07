@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/magiconair/properties/assert"
+	"github.com/twmb/franz-go/pkg/kfake"
 )
 
 // A Spark structured streaming offsets file: a version marker, a metadata
@@ -45,19 +47,6 @@ func TestLastBatch(t *testing.T) {
 // directory: no batch was processed, which must not read as zero alert.
 func TestLastBatchWithoutCommit(t *testing.T) {
 	assert.Equal(t, lastBatch([]string{}), "")
-}
-
-func TestParseOffsets(t *testing.T) {
-	offsets := parseOffsets(`fink_early_sn_candidates_ztf:0:1750
-fink_sso_ztf_candidates_ztf:0:-1
-fink_kn_candidates_ztf:0:
-garbage line`)
-
-	assert.Equal(t, len(offsets), 3)
-	assert.Equal(t, offsets["fink_early_sn_candidates_ztf:0"], int64(1750))
-	// An empty offset must be treated like -1, not like offset zero.
-	assert.Equal(t, offsets["fink_sso_ztf_candidates_ztf:0"], unknownCount)
-	assert.Equal(t, offsets["fink_kn_candidates_ztf:0"], unknownCount)
 }
 
 func TestComputeDeltas(t *testing.T) {
@@ -282,37 +271,211 @@ func TestNativeReaderUnreachableNamenode(t *testing.T) {
 	}
 }
 
-// fakeExec answers every command run in a pod with a fixed output and error.
-func fakeExec(out string, err error) podExecutor {
-	return func(namespace string, pod string, container string, command []string) (string, error) {
-		return out, err
-	}
+// fakeKafka is an in-memory kafkaClient. The offsets are keyed by
+// "topic:partition" and only those of the requested topics are returned.
+type fakeKafka struct {
+	topicList []string
+	err       error
+	latest    map[string]int64
+	earliest  map[string]int64
+	byTime    map[int64]map[string]int64
+	calls     int
 }
 
-// Before the broker distributes its first alert, no filter topic exists, and
-// kafka-get-offsets.sh exits 1 instead of printing nothing: the report must be
-// empty, not fail, so that it succeeds and is simply retried later.
+func (f *fakeKafka) topics(ctx context.Context) ([]string, error) {
+	return f.topicList, f.err
+}
+
+func (f *fakeKafka) offsets(ctx context.Context, topics []string, spec offsetSpec) (map[string]int64, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	source := f.byTime[spec.afterMilli]
+	if spec.latest {
+		source = f.latest
+	} else if spec.earliest {
+		source = f.earliest
+	}
+	res := map[string]int64{}
+	for key, offset := range source {
+		for _, topic := range topics {
+			if strings.HasPrefix(key, topic+":") {
+				res[key] = offset
+			}
+		}
+	}
+	return res, nil
+}
+
+func (f *fakeKafka) close() {}
+
+// Before the broker distributes its first alert, no filter topic exists: the
+// report must be empty, not fail, so that it succeeds and is simply retried
+// later. No offsets are requested then.
 func TestFilterCountsWithoutFilterTopic(t *testing.T) {
-	reporter := &balanceReporter{exec: fakeExec(
-		"Error occurred: Could not match any topic-partitions with the specified filters\n",
-		errors.New("command terminated with exit code 1"))}
+	kafka := &fakeKafka{topicList: []string{"sim_ztf_public_20261130"}}
+	reporter := &balanceReporter{kafka: kafka, topicPrefix: "fink_"}
 
 	counts, err := reporter.filterCounts(time.Now().Add(-time.Hour), time.Now())
 
 	assert.Equal(t, err, nil)
 	assert.Equal(t, len(counts), 0)
+	assert.Equal(t, kafka.calls, 0)
 }
 
-// Any other failure to read the offsets (unreachable broker, denied exec)
-// still fails the report.
+// Any failure to read Kafka (unreachable broker, bad credentials) still fails
+// the report.
 func TestFilterCountsFailsOnOtherErrors(t *testing.T) {
-	reporter := &balanceReporter{exec: fakeExec(
-		"Error occurred: Timed out waiting for a node assignment\n",
-		errors.New("command terminated with exit code 1"))}
+	reporter := &balanceReporter{kafka: &fakeKafka{err: errors.New("broker down")}, topicPrefix: "fink_"}
 
 	_, err := reporter.filterCounts(time.Now().Add(-time.Hour), time.Now())
 
 	assert.Equal(t, err != nil, true)
+}
+
+var (
+	testWindowStart = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	testWindowEnd   = testWindowStart.Add(24 * time.Hour)
+)
+
+func windowKafka(topics []string, hwm, earliest, start, end map[string]int64) *fakeKafka {
+	return &fakeKafka{
+		topicList: topics,
+		latest:    hwm,
+		earliest:  earliest,
+		byTime: map[int64]map[string]int64{
+			testWindowStart.UnixMilli(): start,
+			testWindowEnd.UnixMilli():   end,
+		},
+	}
+}
+
+func TestFilterCounts(t *testing.T) {
+	kafka := windowKafka([]string{"fink_a_ztf"},
+		map[string]int64{"fink_a_ztf:0": 5000},
+		map[string]int64{"fink_a_ztf:0": 0},
+		map[string]int64{"fink_a_ztf:0": 1000},
+		map[string]int64{"fink_a_ztf:0": 1750})
+	reporter := &balanceReporter{kafka: kafka, topicPrefix: "fink_"}
+
+	counts, err := reporter.filterCounts(testWindowStart, testWindowEnd)
+
+	assert.Equal(t, err, nil)
+	assert.Equal(t, counts, []topicCount{{topic: "fink_a_ztf", count: 750}})
+}
+
+func TestFilterCountsIgnoresOtherPrefix(t *testing.T) {
+	kafka := windowKafka([]string{"fink_a_ztf", "k8s_fink_a_ztf"},
+		map[string]int64{"fink_a_ztf:0": 9000, "k8s_fink_a_ztf:0": 500},
+		map[string]int64{"fink_a_ztf:0": 0, "k8s_fink_a_ztf:0": 0},
+		map[string]int64{"fink_a_ztf:0": 100, "k8s_fink_a_ztf:0": 100},
+		map[string]int64{"fink_a_ztf:0": 8000, "k8s_fink_a_ztf:0": 300})
+	reporter := &balanceReporter{kafka: kafka, topicPrefix: "k8s_fink_"}
+
+	counts, err := reporter.filterCounts(testWindowStart, testWindowEnd)
+
+	assert.Equal(t, err, nil)
+	assert.Equal(t, counts, []topicCount{{topic: "k8s_fink_a_ztf", count: 200}})
+}
+
+// The run of the current night has no end bound: the count goes up to the high
+// watermark.
+func TestFilterCountsTimestampPastLastRecord(t *testing.T) {
+	kafka := windowKafka([]string{"fink_a_ztf"},
+		map[string]int64{"fink_a_ztf:0": 10},
+		map[string]int64{"fink_a_ztf:0": 0},
+		map[string]int64{"fink_a_ztf:0": 4},
+		map[string]int64{"fink_a_ztf:0": unknownCount})
+	reporter := &balanceReporter{kafka: kafka, topicPrefix: "fink_"}
+
+	counts, err := reporter.filterCounts(testWindowStart, testWindowEnd)
+
+	assert.Equal(t, err, nil)
+	assert.Equal(t, counts, []topicCount{{topic: "fink_a_ztf", count: 6}})
+}
+
+// A partition the broker did not answer for in the window lookups counts as
+// zero, without panic.
+func TestFilterCountsPartitionMissingFromAnswer(t *testing.T) {
+	kafka := windowKafka([]string{"fink_a_ztf"},
+		map[string]int64{"fink_a_ztf:0": 10},
+		map[string]int64{},
+		map[string]int64{},
+		map[string]int64{})
+	reporter := &balanceReporter{kafka: kafka, topicPrefix: "fink_"}
+
+	counts, err := reporter.filterCounts(testWindowStart, testWindowEnd)
+
+	assert.Equal(t, err, nil)
+	assert.Equal(t, counts, []topicCount{{topic: "fink_a_ztf", count: 0}})
+}
+
+func TestDistributed(t *testing.T) {
+	kafka := &fakeKafka{
+		topicList: []string{"fink_ztf_20261130"},
+		latest:    map[string]int64{"fink_ztf_20261130:0": 40, "fink_ztf_20261130:1": 2},
+	}
+	reporter := &balanceReporter{kafka: kafka, topicPrefix: "fink_"}
+
+	assert.Equal(t, reporter.distributed("20261130"), int64(42))
+}
+
+func TestDistributedUsesPrefix(t *testing.T) {
+	kafka := &fakeKafka{
+		topicList: []string{"fink_ztf_20261130", "k8s_fink_ztf_20261130"},
+		latest:    map[string]int64{"k8s_fink_ztf_20261130:0": 7, "fink_ztf_20261130:0": 99},
+	}
+	reporter := &balanceReporter{kafka: kafka, topicPrefix: "k8s_fink_"}
+
+	assert.Equal(t, reporter.distributed("20261130"), int64(7))
+}
+
+func TestDistributedMissingCountingTopic(t *testing.T) {
+	kafka := &fakeKafka{topicList: []string{"fink_ztf_20261129"}}
+	reporter := &balanceReporter{kafka: kafka, topicPrefix: "fink_"}
+
+	assert.Equal(t, reporter.distributed("20261130"), unknownCount)
+	assert.Equal(t, kafka.calls, 0)
+}
+
+func TestDistributedOnKafkaError(t *testing.T) {
+	reporter := &balanceReporter{kafka: &fakeKafka{err: errors.New("down")}, topicPrefix: "fink_"}
+
+	assert.Equal(t, reporter.distributed("20261130"), unknownCount)
+}
+
+// The counting topic is created on first use: the pseudo-partition -1 a broker
+// answers for a topic it does not hold is no data.
+func TestDistributedIgnoresPseudoPartition(t *testing.T) {
+	kafka := &fakeKafka{
+		topicList: []string{"fink_ztf_20261130"},
+		latest:    map[string]int64{"fink_ztf_20261130:-1": unknownCount},
+	}
+	reporter := &balanceReporter{kafka: kafka, topicPrefix: "fink_"}
+
+	assert.Equal(t, reporter.distributed("20261130"), unknownCount)
+}
+
+// A real client against a fake cluster: only the filter topics of the prefix
+// are counted, within the window, and the counting topic is read per night.
+func TestBalanceKafkaCountsOnKfake(t *testing.T) {
+	addr := newFakeCluster(t, kfake.SeedTopics(1, "fink_early_sn_ztf", "k8s_fink_early_sn_ztf", "fink_ztf_20261130"))
+	inside := testWindowStart.Add(time.Hour)
+	before := testWindowStart.Add(-time.Hour)
+	produce(t, addr, "fink_early_sn_ztf", []time.Time{before, inside, inside, inside})
+	produce(t, addr, "k8s_fink_early_sn_ztf", []time.Time{inside, inside, inside, inside, inside})
+	produce(t, addr, "fink_ztf_20261130", []time.Time{inside, inside, inside, inside, inside, inside})
+
+	reporter := &balanceReporter{kafka: plaintextClient(t, addr), topicPrefix: "fink_"}
+
+	counts, err := reporter.filterCounts(testWindowStart, testWindowEnd)
+
+	assert.Equal(t, err, nil)
+	assert.Equal(t, len(counts), 1)
+	assert.Equal(t, counts[0].topic, "fink_early_sn_ztf")
+	assert.Equal(t, counts[0].count, int64(3))
+	assert.Equal(t, reporter.distributed("20261130"), int64(6))
 }
 
 // A fake Fink API answering the statistics of one night, as the production

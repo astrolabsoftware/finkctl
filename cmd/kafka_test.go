@@ -20,8 +20,20 @@ func TestValidateSaslWithoutCredentials(t *testing.T) {
 }
 
 func TestValidatePlaintextNeedsNoCredentials(t *testing.T) {
-	if err := (kafkaConfig{protocol: "PLAINTEXT", bootstrap: "h:1"}).validate(); err != nil {
+	if err := (kafkaConfig{protocol: "PLAINTEXT", bootstrap: "h:1", prefix: "fink_"}).validate(); err != nil {
 		t.Fatalf("unexpected error: %s", err)
+	}
+}
+
+func TestValidateEmptyPrefix(t *testing.T) {
+	err := kafkaConfig{protocol: "PLAINTEXT", bootstrap: "h:1"}.validate()
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	for _, v := range []string{"--topic-prefix", "KAFKA_TOPIC_PREFIX"} {
+		if !strings.Contains(err.Error(), v) {
+			t.Errorf("error %q does not mention %s", err, v)
+		}
 	}
 }
 
@@ -81,7 +93,7 @@ func TestConfigDefaults(t *testing.T) {
 }
 
 func TestUnreachableKafkaFailsFast(t *testing.T) {
-	c, err := newKafkaClient(kafkaConfig{protocol: "PLAINTEXT", bootstrap: "127.0.0.1:1"})
+	c, err := newKafkaClient(kafkaConfig{protocol: "PLAINTEXT", bootstrap: "127.0.0.1:1", prefix: "fink_"})
 	if err != nil {
 		t.Fatal(err)
 	}
