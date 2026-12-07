@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 )
 
 func TestValidateSaslWithoutCredentials(t *testing.T) {
@@ -189,5 +192,29 @@ func TestValidateBootstrapOnlyCommas(t *testing.T) {
 	err := kafkaConfig{protocol: "PLAINTEXT", bootstrap: " , ", prefix: "fink_"}.validate()
 	if err == nil || !strings.Contains(err.Error(), "bootstrap") {
 		t.Fatalf("expected an empty bootstrap error, got %v", err)
+	}
+}
+
+// A missing topic keeps the unknownCount sentinel; a real partition failure
+// must not, or computeDeltas would replace it by the high watermark.
+func TestCollectOffsets(t *testing.T) {
+	ok := kadm.ListedOffsets{
+		"t":    {0: {Topic: "t", Partition: 0, Offset: 5}, 1: {Topic: "t", Partition: 1, Offset: -1}},
+		"nope": {-1: {Topic: "nope", Partition: -1, Offset: -1, Err: kerr.UnknownTopicOrPartition}},
+	}
+	got, err := collectOffsets(ok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int64{"t:0": 5, "t:1": unknownCount, "nope:-1": unknownCount}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+
+	failed := kadm.ListedOffsets{
+		"t": {0: {Topic: "t", Partition: 0, Offset: -1, Err: kerr.NotLeaderForPartition}},
+	}
+	if _, err := collectOffsets(failed); err == nil || !strings.Contains(err.Error(), "t:0") {
+		t.Errorf("expected an error naming t:0, got %v", err)
 	}
 }

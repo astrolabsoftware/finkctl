@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/sasl/scram"
 )
@@ -117,7 +119,8 @@ type offsetSpec struct {
 
 type kafkaClient interface {
 	topics(ctx context.Context) ([]string, error)
-	// offsets returns keys "topic:partition"; unknownCount when the broker has no offset.
+	// offsets returns keys "topic:partition"; unknownCount when the broker has
+	// no offset or the topic does not exist. A partition failure is an error.
 	offsets(ctx context.Context, topics []string, spec offsetSpec) (map[string]int64, error)
 	close()
 }
@@ -187,15 +190,34 @@ func (k *kadmClient) offsets(ctx context.Context, topics []string, spec offsetSp
 	if err != nil {
 		return nil, k.wrap("list offsets", err)
 	}
+	res, err := collectOffsets(lo)
+	if err != nil {
+		return nil, k.wrap("list offsets", err)
+	}
+	return res, nil
+}
+
+// collectOffsets maps the listed offsets by "topic:partition". A missing topic
+// (reported by kadm as partition -1) and a missing offset give unknownCount;
+// any other partition error fails, since computeDeltas would otherwise replace
+// the failed bound by the high watermark and miscount the night.
+func collectOffsets(lo kadm.ListedOffsets) (map[string]int64, error) {
 	res := make(map[string]int64)
+	var errs []error
 	lo.Each(func(o kadm.ListedOffset) {
 		key := o.Topic + ":" + strconv.Itoa(int(o.Partition))
-		if o.Err != nil || o.Offset < 0 {
+		switch {
+		case o.Err != nil && !errors.Is(o.Err, kerr.UnknownTopicOrPartition):
+			errs = append(errs, fmt.Errorf("partition %s: %w", key, o.Err))
+		case o.Err != nil || o.Offset < 0:
 			res[key] = unknownCount
-			return
+		default:
+			res[key] = o.Offset
 		}
-		res[key] = o.Offset
 	})
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
 	return res, nil
 }
 
