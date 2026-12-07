@@ -88,13 +88,25 @@ func (c kafkaConfig) validate() error {
 	default:
 		return fmt.Errorf("unsupported Kafka protocol %q: use PLAINTEXT or SASL_PLAINTEXT", c.protocol)
 	}
-	if c.bootstrap == "" {
+	if len(seedBrokers(c.bootstrap)) == 0 {
 		return fmt.Errorf("empty Kafka bootstrap server")
 	}
 	if c.prefix == "" {
 		return fmt.Errorf("empty topic prefix: set --topic-prefix or %s", envKafkaPrefix)
 	}
 	return nil
+}
+
+// seedBrokers splits a comma-separated bootstrap list, as Kafka clients accept
+// it, into the broker addresses kgo.SeedBrokers expects.
+func seedBrokers(bootstrap string) []string {
+	var res []string
+	for _, b := range strings.Split(bootstrap, ",") {
+		if b = strings.TrimSpace(b); b != "" {
+			res = append(res, b)
+		}
+	}
+	return res
 }
 
 // offsetSpec selects which offsets to read: exactly one field is set.
@@ -121,7 +133,7 @@ func newKafkaClient(c kafkaConfig) (kafkaClient, error) {
 		return nil, err
 	}
 	opts := []kgo.Opt{
-		kgo.SeedBrokers(c.bootstrap),
+		kgo.SeedBrokers(seedBrokers(c.bootstrap)...),
 		kgo.DialTimeout(5 * time.Second),
 		kgo.RetryTimeout(kafkaTimeout),
 	}

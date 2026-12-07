@@ -156,3 +156,20 @@ func TestGetFinkTopicsOnKfake(t *testing.T) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 }
+
+// A comma-separated bootstrap list, as Kafka clients accept it, must connect.
+func TestFakeBootstrapList(t *testing.T) {
+	addr := newFakeCluster(t, kfake.SeedTopics(1, "fink_t"))
+	c, err := newKafkaClient(kafkaConfig{protocol: "PLAINTEXT", bootstrap: addr + ", " + addr, prefix: "fink_"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.close()
+	got, err := c.topics(testCtx(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, []string{"fink_t"}) {
+		t.Errorf("got %v", got)
+	}
+}

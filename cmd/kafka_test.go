@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -174,5 +175,19 @@ func TestFinkTopics(t *testing.T) {
 	want = []string{"k8s_fink_early_sn_ztf", "k8s_fink_ztf_20261130"}
 	if got := finkTopics("k8s_fink_", mixedTopics); !sameTopics(got, want) {
 		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestSeedBrokersSplitsList(t *testing.T) {
+	got := seedBrokers(" b1:9092, b2:9092 ,,b3:9092")
+	if want := []string{"b1:9092", "b2:9092", "b3:9092"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestValidateBootstrapOnlyCommas(t *testing.T) {
+	err := kafkaConfig{protocol: "PLAINTEXT", bootstrap: " , ", prefix: "fink_"}.validate()
+	if err == nil || !strings.Contains(err.Error(), "bootstrap") {
+		t.Fatalf("expected an empty bootstrap error, got %v", err)
 	}
 }
