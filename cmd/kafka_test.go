@@ -152,20 +152,12 @@ func TestFilterTopicsQuotesPrefix(t *testing.T) {
 }
 
 func TestFinkTopics(t *testing.T) {
-	for _, prefix := range []string{"fink_", "k8s_fink_"} {
-		got := finkTopics(prefix, mixedTopics)
-		if len(got) == 0 {
-			t.Fatalf("%s: no topic selected", prefix)
-		}
-		for _, topic := range got {
-			if !strings.HasPrefix(topic, prefix) {
-				t.Errorf("%s: selected foreign topic %q", prefix, topic)
-			}
-		}
+	want := []string{"fink_early_sn_ztf", "fink_x.y_ztf", "fink_ztf_20261130"}
+	if got := finkTopics("fink_", mixedTopics); !sameTopics(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
-	for _, topic := range finkTopics("fink_", mixedTopics) {
-		if strings.HasPrefix(topic, "k8s_fink_") {
-			t.Errorf("fink_ selection holds k8s_fink topic %q", topic)
-		}
+	want = []string{"k8s_fink_early_sn_ztf", "k8s_fink_ztf_20261130"}
+	if got := finkTopics("k8s_fink_", mixedTopics); !sameTopics(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }

@@ -145,3 +145,14 @@ func TestFakeSaslWrongPassword(t *testing.T) {
 		t.Errorf("error leaks a password: %s", err)
 	}
 }
+
+func TestGetFinkTopicsOnKfake(t *testing.T) {
+	addr := newFakeCluster(t, kfake.SeedTopics(1, "fink_a_ztf", "k8s_fink_a_ztf", "sim_ztf_public_20261130"))
+	got, err := getFinkTopics(testCtx(t), plaintextClient(t, addr), "k8s_fink_")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"k8s_fink_a_ztf"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}

@@ -681,3 +681,12 @@ func TestPrintNoNightVerdict(t *testing.T) {
 		t.Errorf("missing empty verdict:\n%s", out.String())
 	}
 }
+
+func TestGetFinkTopicsUsesPrefix(t *testing.T) {
+	kafka := &fakeKafka{topicList: []string{"fink_a_ztf", "k8s_fink_a_ztf", "sim_ztf_public_20261130"}}
+	got, err := getFinkTopics(context.Background(), kafka, "k8s_fink_")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, got, []string{"k8s_fink_a_ztf"})
+}
