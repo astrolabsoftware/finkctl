@@ -1,0 +1,181 @@
+package cmd
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"sort"
+	"strconv"
+	"time"
+
+	"github.com/spf13/cobra"
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/sasl/scram"
+)
+
+const (
+	defaultKafkaBootstrap = "kafka-cluster-kafka-external-bootstrap.kafka:9094"
+	defaultKafkaProtocol  = "SASL_PLAINTEXT"
+	defaultTopicPrefix    = "fink_"
+
+	envKafkaBootstrap = "KAFKA_BOOTSTRAP"
+	envKafkaProtocol  = "KAFKA_SECURITY_PROTOCOL"
+	envKafkaPrefix    = "KAFKA_TOPIC_PREFIX"
+	envKafkaUsername  = "KAFKA_SASL_USERNAME"
+	envKafkaPassword  = "KAFKA_SASL_PASSWORD"
+
+	// kafkaTimeout bounds a whole Kafka request sequence.
+	kafkaTimeout = 30 * time.Second
+)
+
+var (
+	kafkaBootstrapFlag string
+	kafkaProtocolFlag  string
+	topicPrefixFlag    string
+)
+
+func init() {
+	pf := rootCmd.PersistentFlags()
+	pf.StringVar(&kafkaBootstrapFlag, "kafka-bootstrap", defaultKafkaBootstrap,
+		"Kafka bootstrap server (env "+envKafkaBootstrap+")")
+	pf.StringVar(&kafkaProtocolFlag, "kafka-protocol", defaultKafkaProtocol,
+		"Kafka security protocol: PLAINTEXT or SASL_PLAINTEXT (env "+envKafkaProtocol+")")
+	pf.StringVar(&topicPrefixFlag, "topic-prefix", defaultTopicPrefix,
+		"Prefix of the distribution topics (env "+envKafkaPrefix+")")
+}
+
+// kafkaConfig holds the Kafka connection settings. Credentials only come from
+// the environment and must never be logged nor put in an error message.
+type kafkaConfig struct {
+	bootstrap, protocol, prefix, username, password string
+}
+
+// flagOrEnv returns the flag value if set on the command line, else the
+// environment variable if non-empty, else the flag default.
+func flagOrEnv(cmd *cobra.Command, name, env string) string {
+	f := cmd.PersistentFlags().Lookup(name)
+	if f.Changed {
+		return f.Value.String()
+	}
+	if v := os.Getenv(env); v != "" {
+		return v
+	}
+	return f.DefValue
+}
+
+// kafkaConfigFromFlags builds the configuration: flag, then env, then default.
+func kafkaConfigFromFlags() kafkaConfig {
+	return kafkaConfig{
+		bootstrap: flagOrEnv(rootCmd, "kafka-bootstrap", envKafkaBootstrap),
+		protocol:  flagOrEnv(rootCmd, "kafka-protocol", envKafkaProtocol),
+		prefix:    flagOrEnv(rootCmd, "topic-prefix", envKafkaPrefix),
+		username:  os.Getenv(envKafkaUsername),
+		password:  os.Getenv(envKafkaPassword),
+	}
+}
+
+func (c kafkaConfig) validate() error {
+	switch c.protocol {
+	case "PLAINTEXT":
+	case "SASL_PLAINTEXT":
+		if c.username == "" || c.password == "" {
+			return fmt.Errorf("protocol %s requires %s and %s to be set",
+				c.protocol, envKafkaUsername, envKafkaPassword)
+		}
+	default:
+		return fmt.Errorf("unsupported Kafka protocol %q: use PLAINTEXT or SASL_PLAINTEXT", c.protocol)
+	}
+	if c.bootstrap == "" {
+		return fmt.Errorf("empty Kafka bootstrap server")
+	}
+	return nil
+}
+
+// offsetSpec selects which offsets to read: exactly one field is set.
+type offsetSpec struct {
+	latest, earliest bool
+	afterMilli       int64
+}
+
+type kafkaClient interface {
+	topics(ctx context.Context) ([]string, error)
+	// offsets returns keys "topic:partition"; unknownCount when the broker has no offset.
+	offsets(ctx context.Context, topics []string, spec offsetSpec) (map[string]int64, error)
+	close()
+}
+
+type kadmClient struct {
+	cfg kafkaConfig
+	cl  *kgo.Client
+	adm *kadm.Client
+}
+
+func newKafkaClient(c kafkaConfig) (kafkaClient, error) {
+	if err := c.validate(); err != nil {
+		return nil, err
+	}
+	opts := []kgo.Opt{
+		kgo.SeedBrokers(c.bootstrap),
+		kgo.DialTimeout(5 * time.Second),
+		kgo.RetryTimeout(kafkaTimeout),
+	}
+	if c.protocol == "SASL_PLAINTEXT" {
+		opts = append(opts, kgo.SASL(scram.Auth{User: c.username, Pass: c.password}.AsSha512Mechanism()))
+	}
+	cl, err := kgo.NewClient(opts...)
+	if err != nil {
+		return nil, fmt.Errorf("create Kafka client (bootstrap %s, protocol %s): %w",
+			c.bootstrap, c.protocol, err)
+	}
+	return &kadmClient{cfg: c, cl: cl, adm: kadm.NewClient(cl)}, nil
+}
+
+func (k *kadmClient) wrap(op string, err error) error {
+	return fmt.Errorf("%s (bootstrap %s, protocol %s): %w", op, k.cfg.bootstrap, k.cfg.protocol, err)
+}
+
+func (k *kadmClient) topics(ctx context.Context) ([]string, error) {
+	details, err := k.adm.ListTopics(ctx)
+	if err != nil {
+		return nil, k.wrap("list topics", err)
+	}
+	names := make([]string, 0, len(details))
+	for name, d := range details {
+		if !d.IsInternal {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+func (k *kadmClient) offsets(ctx context.Context, topics []string, spec offsetSpec) (map[string]int64, error) {
+	var (
+		lo  kadm.ListedOffsets
+		err error
+	)
+	switch {
+	case spec.latest:
+		lo, err = k.adm.ListEndOffsets(ctx, topics...)
+	case spec.earliest:
+		lo, err = k.adm.ListStartOffsets(ctx, topics...)
+	default:
+		lo, err = k.adm.ListOffsetsAfterMilli(ctx, spec.afterMilli, topics...)
+	}
+	if err != nil {
+		return nil, k.wrap("list offsets", err)
+	}
+	res := make(map[string]int64)
+	lo.Each(func(o kadm.ListedOffset) {
+		key := o.Topic + ":" + strconv.Itoa(int(o.Partition))
+		if o.Err != nil || o.Offset < 0 {
+			res[key] = unknownCount
+			return
+		}
+		res[key] = o.Offset
+	})
+	return res, nil
+}
+
+func (k *kadmClient) close() { k.cl.Close() }
