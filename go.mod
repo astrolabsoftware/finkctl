@@ -1,6 +1,6 @@
 module github.com/astrolabsoftware/finkctl/v3
 
-go 1.21
+go 1.27
 
 require (
 	github.com/colinmarc/hdfs/v2 v2.4.0
