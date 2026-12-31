@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -36,13 +37,15 @@ const (
 )
 
 var (
-	balancePrefix      string
-	balanceNight       string
-	balanceCron        string
-	balanceNightOffset int
-	balanceNamenode    string
-	balanceHdfsUser    string
-	balanceProdAPI     string
+	balancePrefix        string
+	balanceNight         string
+	balanceRunStart      string
+	balanceRunStop       string
+	balanceSurveyServers string
+	balanceSurveyTopic   string
+	balanceNamenode      string
+	balanceHdfsUser      string
+	balanceProdAPI       string
 )
 
 // topicCount is the number of messages a filter topic received during one run
@@ -59,16 +62,17 @@ type topicCount struct {
 // filters nothing) and distributed the number in the science dataset, so the
 // effect of the quality cuts reads directly between the two.
 type nightBalance struct {
-	night       string
-	consumed    int64
-	rawFiles    int64
-	rawBytes    int64
-	sciFiles    int64
-	sciBytes    int64
-	distributed int64
-	windowStart time.Time
-	windowEnd   time.Time
-	perTopic    []topicCount
+	night        string
+	survey, late int64
+	consumed     int64
+	rawFiles     int64
+	rawBytes     int64
+	sciFiles     int64
+	sciBytes     int64
+	distributed  int64
+	windowStart  time.Time
+	windowEnd    time.Time
+	perTopic     []topicCount
 	// nil when the production statistics are not asked for or not available
 	prod *prodStats
 }
@@ -88,7 +92,7 @@ Counts are read from the sources of truth, so no Spark job is needed:
     read with the native Kafka client (--kafka-bootstrap, --kafka-protocol,
     --topic-prefix, credentials in KAFKA_SASL_USERNAME / KAFKA_SASL_PASSWORD)
 
-Requires an HDFS-backed deployment. Everything but DISTRIB is read from HDFS,
+Requires an HDFS-backed deployment. The checkpoint and datasets are read from HDFS,
 by connecting to the NameNode(s) given with --namenode (RPC port) and to the
 DataNodes, whether HDFS runs in the cluster or outside it. The command must
 run where both are reachable, typically in a pod of the cluster. A broker
@@ -97,6 +101,9 @@ storing its datasets on S3 has no HDFS to read and the command fails.
 Columns:
   NIGHT      observing night (YYYYMMDD), one row per night found under
              <prefix>/raw
+  SURVEY     alerts produced on the survey topics for the night
+  LATE       alerts at or after --run-stop. Both survey counts show "-" for
+             nights no longer retained on the survey cluster.
   IN(kafka)  alerts stream2raw actually read from the survey Kafka cluster.
              Taken from the last *committed* batch of its checkpoint, not from
              the offsets directory: Spark records the offsets a batch is
@@ -128,6 +135,8 @@ counts in between are micro-batch artefacts, not alert counts: raw2science
 starts after stream2raw and flushes at its own pace, so fewer SCI files than
 RAW files means nothing about how many alerts got through.`,
 	Run: func(cmd *cobra.Command, args []string) {
+		window, err := parseRunWindow(balanceRunStart, balanceRunStop)
+		cobra.CheckErr(err)
 		reader, err := newNativeReader(strings.Split(balanceNamenode, ","), balanceHdfsUser)
 		cobra.CheckErr(err)
 		defer reader.close()
@@ -138,8 +147,20 @@ RAW files means nothing about how many alerts got through.`,
 		cobra.CheckErr(err)
 		defer kafka.close()
 
-		reporter, err := newBalanceReporter(reader, kafka, kafkaCfg.prefix, balancePrefix, balanceCron, balanceNightOffset)
-		cobra.CheckErr(err)
+		survey := kafka
+		if balanceSurveyServers != "" {
+			// A public survey cluster must not receive the broker's credentials.
+			survey, err = newKafkaClient(kafkaConfig{
+				bootstrap: balanceSurveyServers, protocol: "PLAINTEXT", prefix: kafkaCfg.prefix,
+			})
+			cobra.CheckErr(err)
+			defer survey.close()
+		}
+		reporter := &balanceReporter{
+			hdfs: reader, prefix: balancePrefix, window: window,
+			kafka: kafka, topicPrefix: kafkaCfg.prefix,
+			survey: survey, surveyTopic: balanceSurveyTopic,
+		}
 
 		nights := []string{balanceNight}
 		if balanceNight == "" {
@@ -173,10 +194,14 @@ func init() {
 		"HDFS path prefix holding the raw and science datasets")
 	getBalanceCmd.Flags().StringVar(&balanceNight, "night", "",
 		"Observing night (YYYYMMDD). Default: every night found under <prefix>/raw")
-	getBalanceCmd.Flags().StringVar(&balanceCron, "cron", "12:00",
-		"UTC time at which a run starts, i.e. the chart value scheduled.schedule")
-	getBalanceCmd.Flags().IntVar(&balanceNightOffset, "night-offset", 24,
-		"Hours between a night and the run processing it, i.e. the chart value scheduled.nightOffsetHours")
+	getBalanceCmd.Flags().StringVar(&balanceRunStart, "run-start", "36:00",
+		"Run start as HH:MM since the observing night at 00:00 UTC (hours may exceed 24)")
+	getBalanceCmd.Flags().StringVar(&balanceRunStop, "run-stop", "60:00",
+		"Run stop as HH:MM since the observing night at 00:00 UTC (hours may exceed 24)")
+	getBalanceCmd.Flags().StringVar(&balanceSurveyServers, "survey-servers", "",
+		"Survey Kafka bootstrap servers (PLAINTEXT). Default: use the configured Kafka cluster")
+	getBalanceCmd.Flags().StringVar(&balanceSurveyTopic, "survey-topic", "ztf_{night}.*",
+		"Survey topic regular expression, with {night} replaced by YYYYMMDD")
 	getBalanceCmd.Flags().StringVar(&balanceNamenode, "namenode", "",
 		"NameNode RPC address(es) to read HDFS from, host:port[,host:port] for HA")
 	cobra.CheckErr(getBalanceCmd.MarkFlagRequired("namenode"))
@@ -271,31 +296,14 @@ func (r *nativeReader) close() {
 // balanceReporter holds the sources the report is collected from. They are
 // resolved once, as a report runs one command per night and per dataset.
 type balanceReporter struct {
-	prefix      string
-	cron        string
-	offsetHours int
-	hdfs        hdfsReader
-	kafka       kafkaClient
+	prefix string
+	window runWindow
+	hdfs   hdfsReader
+	kafka  kafkaClient
 	// topicPrefix is the prefix of the distribution topics, e.g. fink_
 	topicPrefix string
-}
-
-func newBalanceReporter(reader hdfsReader, kafka kafkaClient, topicPrefix string, prefix string, cron string, offsetHours int) (*balanceReporter, error) {
-	if _, err := time.Parse("15:04", cron); err != nil {
-		return nil, fmt.Errorf("invalid cron time %q, expected HH:MM: %w", cron, err)
-	}
-	if offsetHours < 0 {
-		return nil, fmt.Errorf("invalid night offset %d, expected a positive number of hours", offsetHours)
-	}
-
-	return &balanceReporter{
-		prefix:      prefix,
-		cron:        cron,
-		offsetHours: offsetHours,
-		hdfs:        reader,
-		kafka:       kafka,
-		topicPrefix: topicPrefix,
-	}, nil
+	survey      kafkaClient
+	surveyTopic string
 }
 
 // nights returns every observing night present in the raw dataset.
@@ -321,7 +329,7 @@ func (r *balanceReporter) nights() ([]string, error) {
 }
 
 func (r *balanceReporter) balance(night string) (nightBalance, error) {
-	start, end, err := runWindow(night, r.cron, r.offsetHours)
+	start, end, err := r.window.bounds(night)
 	if err != nil {
 		return nightBalance{}, err
 	}
@@ -333,7 +341,13 @@ func (r *balanceReporter) balance(night string) (nightBalance, error) {
 		return nightBalance{}, err
 	}
 
+	survey, late, err := r.surveyCounts(night, end)
+	if err != nil {
+		return nightBalance{}, fmt.Errorf("unable to read survey counts for %s: %w", night, err)
+	}
+
 	balance := nightBalance{
+		survey: survey, late: late,
 		night:       night,
 		consumed:    r.consumed(night),
 		distributed: r.distributed(night),
@@ -478,23 +492,90 @@ func (r *balanceReporter) filterCounts(start time.Time, end time.Time) ([]topicC
 	return computeDeltas(hwm, earliest, startOffsets, endOffsets), nil
 }
 
-// runWindow returns the window during which the run processing the given night
-// produced its messages: from the cron firing that started it to the next one.
-// concurrencyPolicy=Forbid guarantees the windows do not overlap.
-func runWindow(night string, cron string, offsetHours int) (time.Time, time.Time, error) {
+// Both bounds are relative to midnight UTC of the observing night, including
+// when a deployment processes a previous night.
+type runWindow struct {
+	start, stop time.Duration
+}
+
+var runTimePattern = regexp.MustCompile(`^([0-9]{2,}):([0-5][0-9])$`)
+
+func parseRunWindow(start, stop string) (runWindow, error) {
+	parse := func(s string) (time.Duration, error) {
+		m := runTimePattern.FindStringSubmatch(s)
+		if m == nil {
+			return 0, fmt.Errorf("invalid run time %q, expected HH:MM", s)
+		}
+		return time.ParseDuration(m[1] + "h" + m[2] + "m")
+	}
+	from, err := parse(start)
+	if err != nil {
+		return runWindow{}, err
+	}
+	to, err := parse(stop)
+	if err != nil {
+		return runWindow{}, err
+	}
+	if to <= from {
+		return runWindow{}, errors.New("--run-stop must be later than --run-start")
+	}
+	return runWindow{from, to}, nil
+}
+
+func (w runWindow) bounds(night string) (time.Time, time.Time, error) {
 	day, err := time.Parse("20060102", night)
 	if err != nil {
 		return time.Time{}, time.Time{}, fmt.Errorf("invalid night %q, expected YYYYMMDD: %w", night, err)
 	}
+	return day.Add(w.start), day.Add(w.stop), nil
+}
 
-	fire, err := time.Parse("15:04", cron)
+// surveyCounts sums end offsets of the night's fresh topics. A partition
+// without a record at or after stop contributes nothing to the late count.
+func (r *balanceReporter) surveyCounts(night string, stop time.Time) (int64, int64, error) {
+	pattern, err := regexp.Compile("^(" + strings.ReplaceAll(r.surveyTopic, "{night}", night) + ")$")
 	if err != nil {
-		return time.Time{}, time.Time{}, fmt.Errorf("invalid cron time %q, expected HH:MM: %w", cron, err)
+		return 0, 0, fmt.Errorf("invalid --survey-topic: %w", err)
 	}
-
-	start := day.AddDate(0, 0, offsetHours/24).
-		Add(time.Duration(fire.Hour())*time.Hour + time.Duration(fire.Minute())*time.Minute)
-	return start, start.Add(24 * time.Hour), nil
+	ctx, cancel := context.WithTimeout(context.Background(), kafkaTimeout)
+	defer cancel()
+	all, err := r.survey.topics(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	var topics []string
+	for _, topic := range all {
+		if pattern.MatchString(topic) {
+			topics = append(topics, topic)
+		}
+	}
+	if len(topics) == 0 {
+		return unknownCount, unknownCount, nil
+	}
+	end, err := r.survey.offsets(ctx, topics, offsetSpec{latest: true})
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(end) == 0 {
+		return unknownCount, unknownCount, nil
+	}
+	atStop, err := r.survey.offsets(ctx, topics, offsetSpec{afterMilli: stop.UnixMilli()})
+	if err != nil {
+		return 0, 0, err
+	}
+	var total, late int64
+	for key, high := range end {
+		if high == unknownCount {
+			return unknownCount, unknownCount, nil
+		}
+		total += high
+		// New records may have arrived since the high watermark was read.
+		from := resolveOffset(atStop, key, high)
+		if from < high {
+			late += high - from
+		}
+	}
+	return total, late, nil
 }
 
 // lastBatch returns the highest numbered batch of a checkpoint offsets
@@ -706,7 +787,7 @@ func printReport(w io.Writer, balances []nightBalance, prefix string, withProd b
 	fmt.Fprintf(w, "Balance per observing night -- prefix %s\n\n", prefix)
 
 	table := tabwriter.NewWriter(w, 0, 0, 2, ' ', tabwriter.AlignRight)
-	header := "NIGHT\tIN(kafka)\tRAW(f)\tRAW\tSCI(f)\tSCI\tDISTRIB\t"
+	header := "NIGHT\tSURVEY\tIN(kafka)\tLATE\tRAW(f)\tRAW\tSCI(f)\tSCI\tDISTRIB\t"
 	if withProd {
 		header += "PROD(raw)\tPROD(sci)\tCHECK\t"
 	}
@@ -714,9 +795,9 @@ func printReport(w io.Writer, balances []nightBalance, prefix string, withProd b
 
 	totalConsumed, totalDistributed := int64(0), int64(0)
 	for _, balance := range balances {
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t",
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t",
 			balance.night,
-			formatCount(balance.consumed),
+			formatSurvey(balance.survey), formatCount(balance.consumed), formatSurvey(balance.late),
 			formatCount(balance.rawFiles), formatBytes(balance.rawBytes),
 			formatCount(balance.sciFiles), formatBytes(balance.sciBytes),
 			formatCount(balance.distributed))
@@ -739,7 +820,7 @@ func printReport(w io.Writer, balances []nightBalance, prefix string, withProd b
 		}
 	}
 
-	fmt.Fprintf(table, "TOTAL\t%d\t\t\t\t\t%d\t\n", totalConsumed, totalDistributed)
+	fmt.Fprintf(table, "TOTAL\t\t%d\t\t\t\t\t\t%d\t\n", totalConsumed, totalDistributed)
 	table.Flush()
 	fmt.Fprintln(w, balanceVerdict(totalConsumed, totalDistributed))
 
@@ -761,6 +842,13 @@ func printReport(w io.Writer, balances []nightBalance, prefix string, withProd b
 
 	fmt.Fprintln(w, "\n  ~ = window starts at or before the oldest retained message:")
 	fmt.Fprintln(w, "      undercount, the segments were purged by the Kafka retention")
+}
+
+func formatSurvey(value int64) string {
+	if value == unknownCount {
+		return "-"
+	}
+	return formatCount(value)
 }
 
 func formatCount(value int64) string {
