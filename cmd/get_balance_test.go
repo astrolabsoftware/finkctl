@@ -107,32 +107,126 @@ func TestComputeDeltasIgnoresLaterTopic(t *testing.T) {
 	})
 }
 
-// With the default 24h offset, the run processing a night fires at the cron of
-// the following day and ends at the next one.
 func TestRunWindow(t *testing.T) {
-	start, end, err := runWindow("20260810", "12:00", 24)
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
+	for _, tc := range []struct {
+		start, stop string
+		from, to    time.Duration
+	}{
+		{"00:01", "20:00", time.Minute, 20 * time.Hour},
+		{"33:00", "47:00", 33 * time.Hour, 47 * time.Hour},
+		{"12:30", "24:15", 12*time.Hour + 30*time.Minute, 24*time.Hour + 15*time.Minute},
+		{"36:00", "60:00", 36 * time.Hour, 60 * time.Hour},
+	} {
+		window, err := parseRunWindow(tc.start, tc.stop)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start, stop, err := window.bounds("20261231")
+		if err != nil {
+			t.Fatal(err)
+		}
+		night := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+		assert.Equal(t, start, night.Add(tc.from))
+		assert.Equal(t, stop, night.Add(tc.to))
 	}
-
-	assert.Equal(t, start, time.Date(2026, 8, 11, 12, 0, 0, 0, time.UTC))
-	assert.Equal(t, end, time.Date(2026, 8, 12, 12, 0, 0, 0, time.UTC))
 }
 
-// With no offset the run processes the live night, starting the same day.
-func TestRunWindowWithoutOffset(t *testing.T) {
-	start, _, err := runWindow("20260810", "18:30", 0)
-	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
+func TestRunWindowInvalid(t *testing.T) {
+	for _, tc := range [][2]string{
+		{"-1:00", "20:00"}, {"12:60", "20:00"}, {"00:00", "24:0"},
+		{"12:00", "12:00"}, {"20:00", "10:00"}, {"00:00", "999999999999:00"},
+	} {
+		if _, err := parseRunWindow(tc[0], tc[1]); err == nil {
+			t.Errorf("expected invalid window for %q to %q", tc[0], tc[1])
+		}
 	}
-
-	assert.Equal(t, start, time.Date(2026, 8, 10, 18, 30, 0, 0, time.UTC))
-}
-
-func TestRunWindowRejectsInvalidNight(t *testing.T) {
-	if _, _, err := runWindow("2026-08-10", "12:00", 24); err == nil {
+	if _, _, err := (runWindow{}).bounds("2026-08-10"); err == nil {
 		t.Error("expected an error on a night that is not YYYYMMDD")
 	}
+}
+
+func TestSurveyCounts(t *testing.T) {
+	stop := time.Date(2026, 10, 7, 20, 0, 0, 0, time.UTC)
+	survey := &fakeKafka{
+		topicList: []string{"ztf_20261007_a", "ztf_20261007_b", "other_ztf_20261007", "ztf_20261008"},
+		latest: map[string]int64{
+			"ztf_20261007_a:0": 20, "ztf_20261007_a:1": 11, "ztf_20261007_a:2": 0,
+			"ztf_20261007_b:0": 4, "other_ztf_20261007:0": 7, "ztf_20261008:0": 8,
+		},
+		byTime: map[int64]map[string]int64{
+			stop.UnixMilli(): {"ztf_20261007_a:0": 17, "ztf_20261007_a:1": unknownCount},
+		},
+	}
+	r := &balanceReporter{survey: survey, surveyTopic: "ztf_{night}.*"}
+	total, late, err := r.surveyCounts("20261007", stop)
+	assert.Equal(t, err, nil)
+	assert.Equal(t, total, int64(35))
+	assert.Equal(t, late, int64(3))
+
+	total, late, err = r.surveyCounts("20260901", stop)
+	assert.Equal(t, err, nil)
+	assert.Equal(t, total, unknownCount)
+	assert.Equal(t, late, unknownCount)
+	assert.Equal(t, survey.calls, 2)
+
+	survey.latest["ztf_20261007_a:0"] = unknownCount
+	total, late, err = r.surveyCounts("20261007", stop)
+	assert.Equal(t, err, nil)
+	assert.Equal(t, total, unknownCount)
+	assert.Equal(t, late, unknownCount)
+
+	survey.err = errors.New("survey unavailable")
+	if _, _, err := r.surveyCounts("20261007", stop); err == nil {
+		t.Error("expected a survey broker error")
+	}
+}
+
+func TestSurveyCountsAtStop(t *testing.T) {
+	stop := time.UnixMilli(1_700_000_000_000).UTC()
+	addr := newFakeCluster(t, kfake.SeedTopics(2, "ztf_20231114_programid1"))
+	produce(t, addr, "ztf_20231114_programid1", []time.Time{stop.Add(-time.Second), stop, stop.Add(time.Second)})
+	r := &balanceReporter{survey: plaintextClient(t, addr), surveyTopic: "ztf_{night}_programid1"}
+	total, late, err := r.surveyCounts("20231114", stop)
+	assert.Equal(t, err, nil)
+	assert.Equal(t, total, int64(3))
+	assert.Equal(t, late, int64(2))
+}
+
+func TestSurveyBalanceUsesSeparateClusters(t *testing.T) {
+	window, err := parseRunWindow("33:00", "47:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 10, 8, 9, 0, 0, 0, time.UTC)
+	stop := start.Add(14 * time.Hour)
+	survey := newFakeCluster(t, kfake.SeedTopics(1, "ztf_20261007_a"))
+	broker := newFakeCluster(t, kfake.SeedTopics(1, "fink_a_ztf"))
+	produce(t, survey, "ztf_20261007_a", []time.Time{start, stop, stop.Add(time.Minute)})
+	produce(t, broker, "fink_a_ztf", []time.Time{start.Add(-time.Minute), start, stop})
+	r := &balanceReporter{
+		window: window, hdfs: &fakeHdfs{},
+		kafka: plaintextClient(t, broker), topicPrefix: "fink_",
+		survey: plaintextClient(t, survey), surveyTopic: "ztf_{night}.*",
+	}
+	got, err := r.balance("20261007")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, got.survey, int64(3))
+	assert.Equal(t, got.late, int64(2))
+	assert.Equal(t, got.perTopic, []topicCount{{topic: "fink_a_ztf", count: 1}})
+}
+
+func TestSurveyReport(t *testing.T) {
+	var out strings.Builder
+	printReport(&out, []nightBalance{
+		{night: "20261006", survey: unknownCount, late: unknownCount},
+		{night: "20261007", survey: 35, consumed: 32, late: 3},
+	}, "/user/185", false)
+	lines := strings.Split(out.String(), "\n")
+	assert.Equal(t, strings.Fields(lines[2])[:4], []string{"NIGHT", "SURVEY", "IN(kafka)", "LATE"})
+	assert.Equal(t, strings.Fields(lines[3])[:4], []string{"20261006", "-", "0", "-"})
+	assert.Equal(t, strings.Fields(lines[4])[:4], []string{"20261007", "35", "32", "3"})
 }
 
 func TestFormatBytes(t *testing.T) {
